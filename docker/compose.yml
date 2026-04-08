@@ -1,0 +1,84 @@
+version: "3.9"
+
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    image: notice_extract_api:latest
+    container_name: notice-extract-api
+    gpus: all
+    environment:
+      - APP_CONFIG=/app/configs/app.yaml
+      - MINERU_CONFIG=/app/configs/mineru.yaml
+      - EXTRACT_CONFIG=/app/configs/extract.yaml
+      - MODELS_CONFIG=/app/configs/models.yaml
+
+      # runtime switcher 用
+      - MINERU_CONTAINER=notice-extract-mineru
+      - VLLM_CONTAINER=notice-extract-vllm
+      - VLLM_BASE_URL=http://notice-extract-vllm:8000/v1
+    volumes:
+      - ../backend:/app/backend
+      - ../configs:/app/configs
+      - ../data:/app/data
+      - ../backend/prompts:/app/prompts
+
+
+      # 允许 api 控制 docker（runtime_switcher.py 需要）
+      - /var/run/docker.sock:/var/run/docker.sock
+
+      # WSL2 可选：挂驱动目录（你之前已经这么挂了，保留）
+      - /usr/lib/wsl:/usr/lib/wsl:ro
+      - /usr/lib/wsl/drivers:/usr/lib/wsl/drivers:ro
+    ports:
+      - "8002:8002"
+    command: ["python", "-m", "backend.app.main"]
+    depends_on:
+      - mineru
+      - vllm
+
+  mineru:
+    build:
+      context: ..
+      dockerfile: docker/mineru.Dockerfile
+    image: notice_extract_mineru:latest
+    container_name: notice-extract-mineru
+    gpus: all
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - MINERU_CONFIG=/app/configs/mineru.yaml
+      - HF_HOME=/app/data/.cache/huggingface
+      - TRANSFORMERS_CACHE=/app/data/.cache/huggingface
+      - TORCH_HOME=/app/data/.cache/torch
+      - LD_LIBRARY_PATH=/usr/lib/wsl/drivers:/usr/local/nvidia/lib64:/usr/local/nvidia/lib:/usr/lib/x86_64-linux-gnu
+    volumes:
+      - ../data:/app/data
+      - ../configs:/app/configs
+      - /usr/lib/wsl:/usr/lib/wsl:ro
+      - /usr/lib/wsl/drivers:/usr/lib/wsl/drivers:ro
+    # ✅ mineru 常驻待命，API 用 docker exec 调用 mineru -p ... -o ...
+    command: ["sleep", "infinity"]
+
+  vllm:
+    image: vllm/vllm-openai:latest
+    container_name: notice-extract-vllm
+    gpus: all
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - LD_LIBRARY_PATH=/usr/lib/wsl/drivers:/usr/local/nvidia/lib64:/usr/local/nvidia/lib:/usr/lib/x86_64-linux-gnu
+    volumes:
+      # ✅ 你的真实模型根目录（里面包含 Qwen3-4B-Instruct-2507 这个文件夹）
+      - /mnt/d/google/huasu/huice/huice/models:/models:ro
+      - /usr/lib/wsl:/usr/lib/wsl:ro
+      - /usr/lib/wsl/drivers:/usr/lib/wsl/drivers:ro
+    ports:
+      - "8000:8000"
+    # ✅ 不要 sleep！容器起来就跑 server，这样 runtime_switcher 的 /v1/models 才能 ready
+    command: >
+      --model /models/Qwen3-4B-Instruct-2507
+      --served-model-name extractor
+      --host 0.0.0.0
+      --port 8000
+      --max-model-len 3172
+      --gpu-memory-utilization 0.8

@@ -1,0 +1,27 @@
+mineru:
+  mode: "local_subprocess"            # local_subprocess | docker_exec
+  container_name: "notice-extract-mineru"
+
+  # MinerU CLI 模板，后端会自动拼接: -p <input> -o <output_dir>
+  # 这里显式压低 MinerU 内部 vLLM 预留显存（不改主 vLLM）
+  command:
+    - "mineru"
+    - "convert"
+    - "--gpu-memory-utilization"
+    - "0.12"
+    - "--max-model-len"
+    - "4096"
+    - "--max-num-seqs"
+    - "1"
+
+  output_ext: ".md"
+
+  allowed_suffix:
+    - ".pdf"
+    - ".docx"
+    - ".doc"
+    - ".png"
+    - ".jpg"
+    - ".jpeg"
+
+  timeout_seconds: 900

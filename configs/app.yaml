@@ -1,0 +1,15 @@
+app:
+  host: "0.0.0.0"
+  port: 6006
+
+paths:
+  data_dir: "/martin/notice-extract/data"
+  tasks_dir: "/martin/notice-extract/data/tasks"
+  cache_dir: "/martin/notice-extract/data/cache"
+  tmp_dir: "/martin/notice-extract/data/tmp"
+  prompts_dir: "/martin/notice-extract/backend/prompts"
+
+task:
+  id_prefix: "task"
+  keep_days: 7
+  allow_overwrite: false
