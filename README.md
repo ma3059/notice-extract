@@ -1,4 +1,5 @@
 # 目录结构
+
 ```bash
 notice-extract/
 ├── README.md
@@ -112,7 +113,9 @@ notice-extract/
     ├── clean_tasks.py               # 清理过期任务
     └── smoke_test.py                # 冒烟测试：上传->parse->extract
 ```
+
 # 前端目录
+
 ```bash
 frontend/
 ├── index.html
@@ -143,3 +146,5 @@ python -m  http.server 5173 --bind 0.0.0.0
 netsh interface portproxy add v4tov4 listenport=4173 listenaddress=0.0.0.0 connectport=4173 connectaddress=172.22.101.6
 
 netsh advfirewall firewall add rule name="Vite Preview 4173" dir=in action=allow protocol=TCP localport=4173
+```
+

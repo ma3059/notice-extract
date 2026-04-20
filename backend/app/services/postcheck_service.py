@@ -248,7 +248,6 @@ def fill_string_dashes(item: Dict[str, Any]) -> None:
         "计量单位",
         "生产厂家",
         "中标企业",
-        "代理机构",
         "货币类型",
         "质保期",
         "价格备注",

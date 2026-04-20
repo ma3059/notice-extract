@@ -13,6 +13,7 @@ from backend.app.core.logging import setup_logging
 from backend.app.api.routes_parse import router as parse_router
 from backend.app.api.routes_extract import router as extract_router
 from backend.app.api.routes_task import router as task_router
+from backend.app.api.routes_open import router as open_router
 from fastapi.middleware.cors import CORSMiddleware
 
 logger = logging.getLogger("main")
@@ -58,6 +59,7 @@ def create_app() -> FastAPI:
     app.include_router(task_router, prefix="/api")
     app.include_router(files_router, prefix="/api")
     app.include_router(evidence_router, prefix="/api")
+    app.include_router(open_router)
 
     dist_dir = _frontend_dist_dir()
     assets_dir = dist_dir / "assets"
