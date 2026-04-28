@@ -62,8 +62,24 @@ MANUFACTURER_PATTERNS = [
 ]
 
 BRAND_PATTERNS = [
-    r"(?:品牌)\s*[:：]\s*([^\n，。,；;（）()]+)",
+    r"(?:品牌|品牌名称)\s*[:：]\s*([^\n，。,；;（）()]+)",
 ]
+
+# 常见商品通用名/类别词（用于过滤“看起来不像品牌”的前缀）
+_GENERIC_PRODUCT_WORDS = {
+    "塑料袋", "打印机", "复印纸", "文件夹", "碳粉", "硒鼓", "墨盒", "鼠标", "键盘", "网线", "电缆",
+    "胶带", "胶水", "本子", "笔", "粉笔", "海绵纸", "扭扭棒", "碰钟", "乐器", "纸", "袋", "盒", "包",
+    "台", "套", "个", "支", "把", "张", "对", "卷", "桶", "瓶", "箱",
+    "内滤", "外滤", "配件", "耗材", "用品",
+}
+
+_INVALID_MANUFACTURER_TOKENS = {
+    "国产", "进口", "国内", "国外", "中国", "中国制造", "made in china",
+    "直采", "维保", "货物", "服务", "工程", "项目", "标的", "物资", "用品",
+    "通用", "标准", "无品牌", "其他", "其它", "未知",
+}
+
+_MODEL_LIKE_MANUFACTURER_WHITELIST = {"3M"}
 
 
 def _clean_name(s: str) -> Optional[str]:
@@ -112,7 +128,8 @@ def normalize_manufacturer(v: Any) -> str:
     生产厂家后处理归一化：
     - 缺失/空值 -> "-"
     - 纯地名/短地址 -> "-"
-    - 避免把“北京”“广东”“清远市”之类留在生产厂家
+    - 质量层次/业务类别词（如“国产”“进口”“直采”）-> "-"
+    - 对“国产 XXX / 进口 XXX”类前缀做轻清洗，保留可能的真实品牌
     """
     if v is None:
         return "-"
@@ -121,15 +138,35 @@ def normalize_manufacturer(v: Any) -> str:
     if s == "" or s == "-" or s.lower() == "null":
         return "-"
 
+    # HTML 实体和空白归一
+    s = s.replace("&amp;", "&")
+    s = re.sub(r"\s+", " ", s).strip()
+
+    s_lower = s.lower()
+    if s in _INVALID_MANUFACTURER_TOKENS or s_lower in _INVALID_MANUFACTURER_TOKENS:
+        return "-"
+
+    # 去掉“国产/进口/国内/国外”等前缀后再判定（避免误杀真实品牌）
+    s = re.sub(r"^(国产|进口|国内|国外)\s*", "", s).strip()
+    if not s:
+        return "-"
+
+    s_lower = s.lower()
+    if s in _INVALID_MANUFACTURER_TOKENS or s_lower in _INVALID_MANUFACTURER_TOKENS:
+        return "-"
+
     # 纯地名 / 短地址，直接打回
     if _looks_like_geo_name(s):
         return "-"
 
-    # 太短且又不像公司/品牌/厂商名，也打回
-    company_like_keywords = [
-        "公司", "厂", "集团", "科技", "股份", "有限", "制造", "品牌", "软件", "办公"
-    ]
-    if len(s) <= 3 and not any(k in s for k in company_like_keywords):
+    # 典型型号串（如 A265、AB-12、XH200）不是生产厂家
+    # 仅保留少量确有品牌属性的白名单（如 3M）
+    if re.fullmatch(r"[A-Za-z]{1,4}[\-]?[0-9]{1,6}[A-Za-z0-9\-]*", s):
+        if s.upper() not in _MODEL_LIKE_MANUFACTURER_WHITELIST:
+            return "-"
+
+    # 超短且明显不是品牌/厂商时打回；2~4位中文品牌允许保留
+    if len(s) <= 1:
         return "-"
 
     return s
@@ -145,6 +182,100 @@ def normalize_quality_tier(v: Any) -> str:
     if s in {"国产", "进口"}:
         return s
     return "-"
+
+
+def _is_likely_brand_token(token: str) -> bool:
+    if not token:
+        return False
+    t = token.strip()
+    if not t:
+        return False
+
+    # 过滤明显通用词/单位词
+    if t in _GENERIC_PRODUCT_WORDS:
+        return False
+
+    # 单字符（如 A）直接视为非品牌
+    if len(t) <= 1:
+        return False
+
+    # 纯数字或数字+符号通常不是品牌
+    if re.fullmatch(r"[0-9A-Za-z._\-+/]+", t):
+        # 全英文单词可作为品牌，但纯型号串（如AB123）不行
+        has_alpha = re.search(r"[A-Za-z]", t) is not None
+        has_digit = re.search(r"\d", t) is not None
+        if has_alpha and not has_digit and len(t) >= 2:
+            return True
+        return False
+
+    # 2~8 个汉字，且不含明显规格词，可认为是品牌候选
+    if re.fullmatch(r"[\u4e00-\u9fff]{2,8}", t):
+        bad_kw = ["型号", "规格", "尺寸", "数量", "单价", "总价", "合计", "商品", "名称"]
+        if any(k in t for k in bad_kw):
+            return False
+        return True
+
+    # 避免 "A黑白激光无线打印机" 这种前缀噪声被当品牌
+    if re.match(r"^[A-Za-z][\u4e00-\u9fff]", t):
+        return False
+
+    # 中英混排品牌（如 BULL、公牛BULL）
+    if re.search(r"[A-Za-z]", t) and len(t) <= 20:
+        return True
+
+    return False
+
+
+def _extract_brand_from_name_prefix(name: Any) -> Optional[str]:
+    """
+    从“品种名称/规格/型号”的前缀提取品牌：
+    - 有 `/` 时，优先取左侧品牌
+    - 无 `/` 时，仅接受较强品牌形态，避免把型号前缀误识别为品牌
+    """
+    if name is None:
+        return None
+    s = str(name).strip()
+    if not s or s == "-":
+        return None
+
+    # HTML 实体归一
+    s = s.replace("&amp;", "&")
+
+    # 去除前置序号
+    s = re.sub(r"^\s*\d+[\.、]\s*", "", s)
+
+    # 先取第一个空格前片段（品牌常在前）
+    first = s.split()[0] if s.split() else s
+
+    # 1) 处理 A/B 形式，取 A
+    if "/" in first:
+        left = first.split("/")[0].strip()
+        if _is_likely_brand_token(left):
+            return left
+        return None
+
+    # 2) 处理 品牌(英文) 或 品牌（英文）
+    m = re.match(r"^([\u4e00-\u9fffA-Za-z]{2,20})[（(][^）)]+[）)]", first)
+    if m:
+        cand = m.group(1).strip()
+        if _is_likely_brand_token(cand):
+            return cand
+
+    # 3) 处理 中文+英文连写（如 公牛BULL）优先提中文前缀
+    m = re.match(r"^([\u4e00-\u9fff]{2,8})[A-Za-z]{2,}", first)
+    if m:
+        cand = m.group(1).strip()
+        if _is_likely_brand_token(cand):
+            return cand
+
+    # 4) 无 / 时，中文品牌前缀 + 典型商品词（如 雪豹厨房重油去污剂）
+    m = re.match(r"^([\u4e00-\u9fff]{2,6})(厨房|卫生纸|洗衣粉|洗洁精|清洁剂|垃圾袋|抽纸|卷纸)", first)
+    if m:
+        cand = m.group(1).strip()
+        if _is_likely_brand_token(cand):
+            return cand
+
+    return None
 
 
 def extract_supplier_from_text(full_text: str) -> Optional[str]:
@@ -165,7 +296,7 @@ def extract_manufacturer_or_brand_from_text(full_text: str) -> Optional[str]:
     """
     生产厂家兜底逻辑：
     1. 先找 生产厂家 / 厂家 / 制造商
-    2. 没有再找 品牌
+    2. 没有再找 品牌 / 品牌名称
     3. 还没有就返回 None
 
     注意：
@@ -205,12 +336,13 @@ def normalize_currency(full_text: str, item: Dict[str, Any]) -> None:
             item["货币类型"] = "美元"
         return
 
+    # 规则：人民币不落库，统一存空值（None）
     if any(x in t for x in ["人民币", "（人民币）", "CNY", "¥"]):
-        item["货币类型"] = "人民币"
+        item["货币类型"] = None
         return
 
     if "元" in t and item.get("货币类型") in (None, "", "-", "元", "人民币元"):
-        item["货币类型"] = "人民币"
+        item["货币类型"] = None
 
 
 _SPEC_QTY_UNIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[（(]([^（）()]{1,6})[)）]\s*$")
@@ -248,7 +380,6 @@ def fill_string_dashes(item: Dict[str, Any]) -> None:
         "计量单位",
         "生产厂家",
         "中标企业",
-        "货币类型",
         "质保期",
         "价格备注",
         "质量层次",
@@ -265,6 +396,20 @@ def fill_string_dashes(item: Dict[str, Any]) -> None:
         else:
             s = str(v).strip()
             item[k] = s if s and s.lower() != "null" else "-"
+
+    # 货币类型特殊规则：人民币/元/CNY/¥ 统一存空值；其它空字符串也存空值
+    c = item.get("货币类型")
+    if c is None:
+        item["货币类型"] = None
+    elif isinstance(c, str):
+        cs = c.strip()
+        if cs == "" or cs.lower() == "null" or cs in {"-", "元", "人民币元", "人民币", "CNY", "¥"}:
+            item["货币类型"] = None
+        else:
+            item["货币类型"] = cs
+    else:
+        cs = str(c).strip()
+        item["货币类型"] = None if (not cs or cs.lower() == "null") else cs
 
 
 def _is_fee_row(name: Optional[str]) -> bool:
@@ -321,26 +466,17 @@ def compute_package_total(items: List[Dict[str, Any]]) -> Optional[float]:
 
 def assign_package_total_middle_row_only(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    模拟前端表格“纵向合并”的效果：
-    - 只在中间那一行显示一个总包价
-    - 其他行全部置空
-    例：
-      3 行 -> 显示在 index=1
-      4 行 -> 显示在 index=2
+    兼容旧函数名：当前策略改为“每一行都写入包总价”。
     """
     if not items:
         return items
 
     pkg_total = compute_package_total(items)
-    middle_idx = len(items) // 2
 
-    for idx, it in enumerate(items):
+    for it in items:
         if not isinstance(it, dict):
             continue
-        if idx == middle_idx:
-            it["包总价"] = pkg_total
-        else:
-            it["包总价"] = None
+        it["包总价"] = pkg_total
 
     return items
 
@@ -370,9 +506,19 @@ def postprocess_items(
         if supplier and it.get("中标企业") in (None, "", "-", "null"):
             it["中标企业"] = supplier
 
-        # 生产厂家兜底：仅用“生产厂家/厂家/制造商/品牌”提取结果
-        if manufacturer_or_brand and it.get("生产厂家") in (None, "", "-", "null"):
-            it["生产厂家"] = manufacturer_or_brand
+        # 生产厂家兜底：优先用“生产厂家/厂家/制造商/品牌”提取结果
+        if it.get("生产厂家") in (None, "", "-", "null"):
+            if manufacturer_or_brand:
+                it["生产厂家"] = manufacturer_or_brand
+            else:
+                # 先看规格（仅 / 左侧强规则），再看品种名称前缀
+                spec_cand = _extract_brand_from_name_prefix(it.get("规格"))
+                if spec_cand:
+                    it["生产厂家"] = spec_cand
+                else:
+                    name_cand = _extract_brand_from_name_prefix(it.get("品种名称"))
+                    if name_cand:
+                        it["生产厂家"] = name_cand
 
         normalize_qty_unit_spec(it)
         normalize_currency(full_text, it)

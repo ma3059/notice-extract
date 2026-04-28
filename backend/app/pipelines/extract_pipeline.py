@@ -103,6 +103,26 @@ def _safe_eta(elapsed_sec: float, finished_steps: int, total_steps: int) -> int 
     return int(math.ceil(avg * remain))
 
 
+def _should_fail_on_under_extraction(expected_rows: int, actual_items: int) -> bool:
+    """
+    判定是否疑似“输出被截断/严重漏抽”，应直接失败。
+
+    规则（保守）：
+    - expected_rows < 2: 不判失败（避免误伤非表格）
+    - expected_rows >= 2 且 actual_items == 0: 失败
+    - expected_rows >= 8 且 actual_items <= 1: 失败（典型只落1条）
+    - actual_items / expected_rows < 0.4: 失败
+    """
+    if expected_rows < 2:
+        return False
+    if actual_items <= 0:
+        return True
+    if expected_rows >= 8 and actual_items <= 1:
+        return True
+    ratio = actual_items / max(expected_rows, 1)
+    return ratio < 0.4
+
+
 def _push_progress(
     *,
     task_id: str,
@@ -151,23 +171,30 @@ async def _extract_one_group(
     prompts_dir: Path,
     task_log,
 ) -> List[Dict[str, Any]]:
+    expected_rows = _count_table_rows_in_candidates(candidates_md_path)
+
     obj = await chat_extract_items(
         candidates_text=candidates_text,
         prompts_dir=prompts_dir,
         task_log=task_log,
         retries=1,
+        allow_empty_items=(expected_rows < 2),
     )
     raw_items = obj.get("items", [])
     if not isinstance(raw_items, list):
         raw_items = []
 
     # 检测表格行数与抽取结果不一致
-    expected_rows = _count_table_rows_in_candidates(candidates_md_path)
     actual_items = len(raw_items)
     if expected_rows > 0 and actual_items < expected_rows:
         task_log.warning(
             f"table row mismatch | group={group_source} | expected={expected_rows} | "
             f"actual={actual_items} | possible under-extraction"
+        )
+
+    if _should_fail_on_under_extraction(expected_rows, actual_items):
+        raise RuntimeError(
+            f"under-extraction detected (group={group_source}): expected_rows={expected_rows}, actual_items={actual_items}"
         )
 
     raw_items = postprocess_items(raw_items, parsed_dir=dirs["parsed"], allowed_sources=[group_source])
@@ -281,23 +308,31 @@ async def run_extract(task_id: str, force: bool = False) -> list[ItemSchema]:
                 message="正在调用大模型抽取单来源候选片段",
             )
 
+            expected_rows = _count_table_rows_in_candidates(candidates_md)
+
             obj = await chat_extract_items(
                 candidates_text=candidates_text,
                 prompts_dir=prompts_dir,
                 task_log=task_log,
                 retries=1,
+                allow_empty_items=(expected_rows < 2),
             )
             raw_items = obj.get("items", [])
             if not isinstance(raw_items, list):
                 raw_items = []
 
             # 检测表格行数与抽取结果不一致
-            expected_rows = _count_table_rows_in_candidates(candidates_md)
             actual_items = len(raw_items)
             if expected_rows > 0 and actual_items < expected_rows:
                 task_log.warning(
                     f"table row mismatch | expected={expected_rows} | actual={actual_items} | "
                     f"candidates={candidates_md.name} | possible under-extraction"
+                )
+
+            if _should_fail_on_under_extraction(expected_rows, actual_items):
+                raise RuntimeError(
+                    f"under-extraction detected: expected_rows={expected_rows}, actual_items={actual_items}, "
+                    f"candidates={candidates_md.name}"
                 )
 
             _push_progress(
@@ -400,7 +435,7 @@ async def run_extract(task_id: str, force: bool = False) -> list[ItemSchema]:
 
         context_text_all = "\n\n".join(context_all_parts)
 
-        # 关键新增：总包价只在中间行显示一次，模拟表格纵向合并效果
+        # 总包价写入每一行，便于前端逐行写表
         raw_items_all = assign_package_total_middle_row_only(raw_items_all)
 
         items: list[ItemSchema] = []

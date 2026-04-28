@@ -3,7 +3,7 @@ vllm:
   model: "extractor"
   timeout_seconds: 120
   temperature: 0.0
-  max_tokens: 4096
+  max_tokens: 8192
   runtime:
     strategy: "keep_vllm_running"
     pid_file: "/martin/notice-extract/data/tmp/vllm.pid"

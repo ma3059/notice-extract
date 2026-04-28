@@ -187,16 +187,177 @@ def _normalize_extract_obj(obj: Any) -> Dict[str, Any]:
     raise ValueError("Invalid schema: missing 'items' list")
 
 
+def _salvage_items_from_broken_json(text: str) -> Optional[Dict[str, Any]]:
+    """
+    Best-effort salvage when full JSON is invalid:
+    - Try to locate items array region
+    - Incrementally extract top-level {...} item objects
+    - Keep only objects that can be parsed individually
+    """
+    if not text:
+        return None
+
+    t = text.strip()
+    i = t.find('"items"')
+    if i < 0:
+        return None
+
+    lb = t.find("[", i)
+    if lb < 0:
+        return None
+
+    # if closing ] is missing, use tail as-is and rely on object scanning
+    rb = t.rfind("]")
+    arr_text = t[lb + 1: rb] if rb > lb else t[lb + 1:]
+
+    items = []
+    depth = 0
+    in_str = False
+    escape = False
+    start = -1
+
+    for idx, ch in enumerate(arr_text):
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+
+        if ch == '"':
+            in_str = True
+            continue
+
+        if ch == "{":
+            if depth == 0:
+                start = idx
+            depth += 1
+            continue
+
+        if ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    chunk = arr_text[start:idx + 1]
+                    try:
+                        obj = orjson.loads(chunk)
+                        if isinstance(obj, dict):
+                            items.append(obj)
+                    except Exception:
+                        pass
+                    start = -1
+
+    if items:
+        return {"items": items}
+    return None
+
+
+def _escape_control_chars_in_json_strings(s: str) -> str:
+    """
+    Escape raw control chars within JSON strings (e.g. literal newlines from model output).
+    """
+    out: list[str] = []
+    in_str = False
+    escape = False
+
+    for ch in s:
+        if in_str:
+            if escape:
+                out.append(ch)
+                escape = False
+                continue
+
+            if ch == "\\":
+                out.append(ch)
+                escape = True
+                continue
+
+            if ch == '"':
+                out.append(ch)
+                in_str = False
+                continue
+
+            # JSON strings cannot contain raw control chars
+            if ch == "\n":
+                out.append("\\n")
+                continue
+            if ch == "\r":
+                out.append("\\r")
+                continue
+            if ch == "\t":
+                out.append("\\t")
+                continue
+
+            out.append(ch)
+            continue
+
+        out.append(ch)
+        if ch == '"':
+            in_str = True
+
+    return "".join(out)
+
+
+def _try_parse_with_trimmed_suffix(cleaned: str, max_trim: int = 1200) -> Optional[Dict[str, Any]]:
+    """
+    Try to recover when model appends a broken tail near the end.
+    Keep JSON prefix ending at a plausible object close and parse it.
+    """
+    if not cleaned:
+        return None
+
+    end = cleaned.rfind("}")
+    if end < 0:
+        return None
+
+    trimmed = 0
+    while end >= 0 and trimmed <= max_trim:
+        cand = cleaned[: end + 1]
+        try:
+            return _normalize_extract_obj(orjson.loads(cand))
+        except Exception:
+            prev = cleaned.rfind("}", 0, end)
+            if prev < 0:
+                break
+            trimmed += (end - prev)
+            end = prev
+
+    return None
+
+
 def _parse_json_strict(text: str) -> Dict[str, Any]:
     cleaned = _clean_model_output(text)
 
     try:
         return _normalize_extract_obj(orjson.loads(cleaned))
     except Exception:
-        j = _extract_first_json_value(cleaned)
-        if not j:
-            raise ValueError("No JSON value found in model output")
-        return _normalize_extract_obj(orjson.loads(j))
+        pass
+
+    repaired = _escape_control_chars_in_json_strings(cleaned)
+    if repaired != cleaned:
+        try:
+            return _normalize_extract_obj(orjson.loads(repaired))
+        except Exception:
+            pass
+
+    j = _extract_first_json_value(repaired)
+    if j:
+        try:
+            return _normalize_extract_obj(orjson.loads(j))
+        except Exception:
+            pass
+
+    trimmed_obj = _try_parse_with_trimmed_suffix(repaired)
+    if trimmed_obj is not None:
+        return _normalize_extract_obj(trimmed_obj)
+
+    salvaged = _salvage_items_from_broken_json(repaired)
+    if salvaged is not None:
+        return _normalize_extract_obj(salvaged)
+
+    raise ValueError("No JSON value found in model output")
 
 
 def _log_usage(task_log: logging.Logger, data: Dict[str, Any]) -> None:
@@ -255,6 +416,16 @@ def _raise_for_http_error(resp: httpx.Response) -> None:
     raise RuntimeError(f"LLM request failed (HTTP {resp.status_code}): {err_msg}")
 
 
+def _extract_finish_reason_from_response(data: Dict[str, Any]) -> Optional[str]:
+    choices = data.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return None
+    reason = choices[0].get("finish_reason")
+    if reason is None:
+        return None
+    return str(reason)
+
+
 def _extract_content_from_response(data: Dict[str, Any]) -> str:
     choices = data.get("choices") or []
     if not choices:
@@ -287,6 +458,7 @@ async def _post_chat_completions(
     cfg: VLLMConfig,
     system_prompt: str,
     user_prompt: str,
+    enforce_json: bool = False,
 ) -> httpx.Response:
     """
     Prefer chat/completions and explicitly disable Qwen thinking.
@@ -304,6 +476,9 @@ async def _post_chat_completions(
             "enable_thinking": False
         },
     }
+    if enforce_json:
+        # 尽量约束服务端返回合法 JSON（部分服务端可能不支持）
+        payload["response_format"] = {"type": "json_object"}
 
     timeout = httpx.Timeout(
         timeout=cfg.timeout_seconds,
@@ -357,6 +532,7 @@ async def chat_extract_items(
     prompts_dir: Path,
     task_log: logging.Logger,
     retries: int = 1,
+    allow_empty_items: bool = True,
 ) -> Dict[str, Any]:
     """
     Call vLLM OpenAI-compatible API and return parsed dict:
@@ -391,7 +567,19 @@ async def chat_extract_items(
                 cfg.model,
             )
 
-            resp = await _post_chat_completions(cfg, system_prompt, user_prompt)
+            req_user_prompt = user_prompt
+            if attempt > 0:
+                req_user_prompt = (
+                    user_prompt
+                    + "\n\n【重试强约束】必须覆盖候选中的全部明细表数据行；"
+                    + "若候选含明细行，严禁输出{\"items\":[]}。"
+                    + "\n【重试JSON约束】仅输出1个可被标准JSON解析器解析的JSON对象；"
+                    + "字符串内禁止原始换行/制表符，必须使用转义；"
+                    + "禁止在JSON对象后输出任何额外字符。"
+                )
+
+            # 默认走普通 chat（避免 vLLM structured output 兼容问题）
+            resp = await _post_chat_completions(cfg, system_prompt, req_user_prompt, enforce_json=False)
 
             # only fallback when endpoint unsupported
             if resp.status_code in (404, 405, 501):
@@ -407,10 +595,12 @@ async def chat_extract_items(
             data = resp.json()
             _log_usage(task_log, data)
 
+            finish_reason = _extract_finish_reason_from_response(data)
             content = _extract_content_from_response(data)
             task_log.info(
-                "llm response received | mode=%s | chars=%s",
+                "llm response received | mode=%s | finish_reason=%s | chars=%s",
                 used_mode,
+                finish_reason,
                 len(content),
             )
 
@@ -424,11 +614,46 @@ async def chat_extract_items(
                 _safe_preview(cleaned, 400),
             )
 
+            # 若服务端因为长度截断，优先给出更明确错误
+            if finish_reason and str(finish_reason).lower() == "length":
+                raise ValueError(
+                    f"Model output truncated by max_tokens (finish_reason=length). cleaned_chars={len(cleaned)}"
+                )
+
             try:
                 obj = _parse_json_strict(cleaned)
             except Exception as pe:
+                # 记录尾部，便于判断是否在 JSON 中途截断
+                tail = cleaned[-300:] if cleaned else ""
+                task_log.warning(
+                    "llm json parse failed | finish_reason=%s | cleaned_chars=%s | tail=%s",
+                    finish_reason,
+                    len(cleaned),
+                    _safe_preview(tail, 300),
+                )
                 preview = _safe_preview(content, 1200)
-                raise ValueError(f"Model output is not valid JSON. preview={preview}") from pe
+                raise ValueError(
+                    f"Model output is not valid JSON. finish_reason={finish_reason}; cleaned_chars={len(cleaned)}; preview={preview}"
+                ) from pe
+
+            # 兜底：若解析后 items 为空，先做一次加强重试，避免模型保守返回空数组
+            if not isinstance(obj.get("items"), list):
+                raise ValueError("Invalid schema after parse/salvage: missing items list")
+
+            if len(obj["items"]) == 0:
+                if allow_empty_items:
+                    task_log.info(
+                        "llm returned empty items | attempt=%s | allow_empty_items=true",
+                        attempt + 1,
+                    )
+                    return obj
+                if attempt < retries:
+                    task_log.warning(
+                        "llm returned empty items | attempt=%s | retry_with_guard=true",
+                        attempt + 1,
+                    )
+                    continue
+                raise ValueError("Parsed JSON but items is empty")
 
             if "items" not in obj or not isinstance(obj["items"], list):
                 raise ValueError("Invalid schema: missing 'items' list")

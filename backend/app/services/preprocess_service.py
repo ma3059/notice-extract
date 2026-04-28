@@ -339,51 +339,115 @@ def _write_candidates_files(
 
 def _count_table_rows_in_candidates(candidates_md_path: Path) -> int:
     """
-    统计 candidates.md 中表格的数据行总数（不含表头/分隔行/总价行）。
-    用于后处理阶段检测 LLM 是否漏抽。
+    统计 candidates.md 中“可抽取标的明细表”的数据行数。
+
+    关键约束：
+    - 只统计包含明细列头的表（如：标的名称/规格型号/数量/单价/金额）
+    - 排除供应商信息表（如：成交供应商名称/地址/供应商）
+    - 同一张表若在候选中重复出现，按表头+数据行去重
     """
     if not candidates_md_path.exists():
         return 0
 
     text = candidates_md_path.read_text(encoding="utf-8", errors="ignore")
 
+    def _is_summary_row(s: str) -> bool:
+        return bool(re.search(r"总价|合计|总计", s or ""))
+
+    def _is_detail_header(s: str) -> bool:
+        if not s:
+            return False
+        hit = [
+            "标的", "品种", "名称", "规格", "型号", "数量", "单位", "单价", "金额", "总价", "成交价",
+        ]
+        score = sum(1 for k in hit if k in s)
+        return score >= 3
+
+    def _is_supplier_header(s: str) -> bool:
+        if not s:
+            return False
+        bad = ["成交供应商", "中标供应商", "供应商名称", "供应商地址", "地址", "统一社会信用代码"]
+        return any(k in s for k in bad)
+
     total_rows = 0
+    seen_tables = set()
 
-    # 统计 HTML 表格中的 <tr> 行
-    # MinerU 常常把整张表写在一行，所以用正则提取所有 <tr>...</tr>
-    tr_blocks = re.findall(r"<tr[^>]*>(.*?)</tr>", text, re.IGNORECASE | re.DOTALL)
-    for tr_content in tr_blocks:
-        # 跳过含 <th> 的表头行
-        if "<th" in tr_content.lower():
+    # ---------- HTML 表格 ----------
+    table_blocks = re.findall(r"<table\b[\s\S]*?</table>", text, re.IGNORECASE)
+    for table in table_blocks:
+        tr_blocks = re.findall(r"<tr[^>]*>(.*?)</tr>", table, re.IGNORECASE | re.DOTALL)
+        if not tr_blocks:
             continue
-        # 跳过"总价/合计"汇总行
-        if re.search(r"总价|合计|总计", tr_content):
-            continue
-        # 含 <td> 的才是数据行
-        if "<td" in tr_content.lower():
-            total_rows += 1
 
-    # 统计 Markdown 表格中的数据行
+        header_text = ""
+        data_rows = []
+        for tr in tr_blocks:
+            row_text = re.sub(r"<[^>]+>", " ", tr)
+            row_text = re.sub(r"\s+", " ", row_text).strip()
+            if not row_text:
+                continue
+            if "<th" in tr.lower() and not header_text:
+                header_text = row_text
+                continue
+            if "<td" in tr.lower() and not _is_summary_row(row_text):
+                data_rows.append(row_text)
+
+        if not header_text and data_rows:
+            header_text = data_rows[0]
+
+        if not _is_detail_header(header_text):
+            continue
+        if _is_supplier_header(header_text):
+            continue
+
+        table_key = ("html", header_text, tuple(data_rows))
+        if table_key in seen_tables:
+            continue
+        seen_tables.add(table_key)
+
+        total_rows += len(data_rows)
+
+    # ---------- Markdown 表格 ----------
     lines = text.splitlines()
-    in_md_table = False
-    md_header_done = False
-    for line in lines:
-        if MD_TABLE_LINE_RE.match(line):
-            if not in_md_table:
-                in_md_table = True
-                md_header_done = False
-                continue  # 第一行是表头
-            if not md_header_done:
-                # 第二行通常是分隔符 |---|---|
-                md_header_done = True
+    i = 0
+    n = len(lines)
+    while i < n:
+        if not MD_TABLE_LINE_RE.match(lines[i]):
+            i += 1
+            continue
+
+        start = i
+        while i < n and MD_TABLE_LINE_RE.match(lines[i]):
+            i += 1
+        block = lines[start:i]
+        if len(block) < 2:
+            continue
+
+        header = block[0]
+        data_rows = block[2:] if len(block) >= 2 else []
+
+        header_text = re.sub(r"\|", " ", header)
+        header_text = re.sub(r"\s+", " ", header_text).strip()
+        if not _is_detail_header(header_text):
+            continue
+        if _is_supplier_header(header_text):
+            continue
+
+        cleaned_rows = []
+        for r in data_rows:
+            if _is_summary_row(r):
                 continue
-            # 跳过"总价/合计"汇总行
-            if re.search(r"总价|合计|总计", line):
-                continue
-            total_rows += 1
-        else:
-            in_md_table = False
-            md_header_done = False
+            rr = re.sub(r"\|", " ", r)
+            rr = re.sub(r"\s+", " ", rr).strip()
+            if rr:
+                cleaned_rows.append(rr)
+
+        table_key = ("md", header_text, tuple(cleaned_rows))
+        if table_key in seen_tables:
+            continue
+        seen_tables.add(table_key)
+
+        total_rows += len(cleaned_rows)
 
     return total_rows
 
